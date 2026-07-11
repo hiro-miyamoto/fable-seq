@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="UTF-8"><title>MONTREAL v1</title>
+<style>
+:root{--bg:#0d1210;--fg:#cfe3d8;--dim:#5a7568;--gold:#d4b483;--green:#7fb069;--rose:#c98a8a}
+body{background:var(--bg);color:var(--fg);font-family:'Courier New',monospace;margin:0;padding:10px 14px}
+h1{font-size:1.1rem;letter-spacing:.5em;color:var(--gold);margin:4px 0 2px}
+.sub{font-size:.62rem;color:var(--dim);margin-bottom:8px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:#131a17;border:1px solid #1e2a24;border-radius:6px;padding:7px 10px;margin-bottom:6px;font-size:.72rem}
+label{display:flex;gap:4px;align-items:center;color:#9db8ab}
+input[type=number]{width:3.4rem;background:#0a0f0d;color:var(--fg);border:1px solid #2a3a32;border-radius:3px;padding:2px 4px}
+input[type=range]{width:150px}
+select{background:#0a0f0d;color:var(--fg);border:1px solid #2a3a32;border-radius:3px;padding:2px}
+button{background:#1c2b24;color:var(--fg);border:1px solid #34493e;border-radius:4px;padding:4px 12px;cursor:pointer;font-family:inherit;font-size:.72rem}
+button:hover{background:#27392f}
+#stat{font-size:.68rem;color:var(--dim);margin:4px 0}
+canvas{width:100%;background:#0a0e0c;border:1px solid #1e2a24;border-radius:6px}
+.age{color:var(--gold)}
+</style></head><body>
+<h1>MONTREAL</h1>
+<div class="sub">弐ノ機関 — 二人の対話 × 樹齢(Árvore73↔Montreal89実測補間) · ジスモンチの手/ヘイデンの手</div>
+<div class="row">
+  <button id="btnGen">⟳ 生成</button>
+  <label>長さ<input type="number" id="genLen" value="240" min="60" max="600">秒</label>
+  <label>主音<select id="tonic"><option value="0">C</option><option value="2" selected>D</option><option value="4">E</option><option value="5">F</option><option value="7">G</option><option value="9">A</option><option value="10">A#</option></select></label>
+  <label>BPM<input type="number" id="bpm" value="92" min="50" max="160"></label>
+  <label>種<input type="number" id="seed" value="1" min="0" max="9999"></label>
+  <label class="age">樹齢<input type="range" id="age" value="100" min="0" max="100">%<span id="ageLbl">1989</span></label>
+</div>
+<div class="row">
+  <button id="btnPlay">▶ 再生</button><button id="btnStop">■ 停止</button>
+  <label><input type="checkbox" id="loopOn" checked>ループ</label>
+  <button id="btnPanic">🔇 全消音</button>
+  <button id="btnMidi">↓ MIDI書出</button>
+  <label>MIDI<select id="midiSel"><option value="">(未接続)</option></select></label>
+  <label>Gch<input type="number" id="chG" value="2" min="1" max="16"></label>
+  <label>Hch<input type="number" id="chH" value="1" min="1" max="16"></label>
+</div>
+<div id="stat">待機 — 生成を押せ</div>
+<canvas id="roll" height="360"></canvas>
+<script>
+'use strict';
+const g=id=>document.getElementById(id);
+let RNG=null;
+function seedRng(s){let a=s>>>0||1;RNG=()=>{a^=a<<13;a^=a>>>17;a^=a<<5;a>>>=0;return a/4294967296;};}
+function pick(tbl){let tw=0;for(const [v,w] of tbl)tw+=w;let r=RNG()*tw;for(const [v,w] of tbl){r-=w;if(r<=0)return v;}return tbl[0][0];}
+// ═══ 実測定数(Árvore73 / Montreal89) ═══
+const AGE={ pulse:[6.4,4.8],           // 色変更/分
+  stayMax:[48,128],                     // 最長滞在s
+  constW:[0.42,0.52],                   // 憲法{0,5,7}占有
+  st7:[0.03,0.25], st5:[0.23,0.10],     // Salvador実測: 柱の移住(4度→5度)
+  dens:[3.9,7.8],                       // 音/s(全体)
+  colorFlat:[1.0,0.45] };               // 色度数の平坦さ(若=均等·熟=厳選)
+const HADEN={move:[[5,13],[-2,11],[1,10],[-5,10],[-3,9],[-1,9],[2,8],[3,8],[4,6],[-4,5],[-6,4],[6,2]], hold:0.30, duty:0.67};
+function lerp(a,b,t){return a+(b-a)*t;}
+// ═══ 生成 ═══
+const ST={ev:[],playing:false,midiOut:null,timer:null,t0:0,dur:0};
+function generate(){
+  seedRng(+g('seed').value||1);
+  const lenSec=+g('genLen').value||240, tonic=+g('tonic').value||2, bpm=+g('bpm').value||92;
+  const A=(+g('age').value||0)/100;
+  const beat=60/bpm, tatum=beat/4, bar=beat*4;
+  const ev=[]; const STRUCT=[];
+  // ── 磁場計画: 脈=色変更/分(樹齢補間)·滞在は指数分布を上限でカット ──
+  const pulse=lerp(AGE.pulse[0],AGE.pulse[1],A);
+  const stayMax=lerp(AGE.stayMax[0],AGE.stayMax[1],A);
+  const meanStay=60/pulse*0.68;
+  let t=0; let rootPc=tonic;
+  const constW=lerp(AGE.constW[0],AGE.constW[1],A);
+  const flat=lerp(AGE.colorFlat[0],AGE.colorFlat[1],A);
+  const w7=lerp(AGE.st7[0],AGE.st7[1],A), w5=lerp(AGE.st5[0],AGE.st5[1],A);
+  while(t<lenSec){
+    let stay=(RNG()<0.13)?stayMax*(0.72+RNG()*0.28):-Math.log(1-RNG())*meanStay;   // 重い裾: たまの長い不動
+    stay=Math.max(6,Math.min(stayMax,stay));
+    stay=Math.round(stay/bar)*bar||bar;
+    // 度数重み: 憲法{0,5,7}=constW配分(5/7は樹齢で移住)·色{2,3,10}+若の影{1,6,9,11}
+    const cw=[['0',constW*0.5],['5',constW*w5/(w5+w7)],['7',constW*w7/(w5+w7)]];
+    const colors=[[2,1],[3,1.2],[10,1.1],[9,flat*0.8],[1,flat*0.6],[6,flat*0.7],[11,flat*0.5],[4,0.5]];
+    const pcs=[0,5,7]; const pw={0:constW*0.5,5:constW*w5/(w5+w7)*2,7:constW*w7/(w5+w7)*2};
+    // 色を2〜4度数入場させる(若いほど多く)
+    const nCol=2+Math.round(flat*2*RNG());
+    const shuffled=colors.slice().sort(()=>RNG()-0.5).slice(0,nCol);
+    for(const [st5,w] of shuffled){ pcs.push(st5); pw[st5]=(1-constW)/nCol; }
+    STRUCT.push({t, stay, rootPc, sts:pcs.slice().sort((a,b)=>a-b), w:pw});
+    t+=stay;
+    // 根の歩み: ヘイデン実測(hold30%)
+    if(RNG()>=HADEN.hold){ rootPc=(rootPc+pick(HADEN.move)+12)%12; }
+  }
+  // ── ジスモンチの手(歌·彫刻セル·前傾) ──
+  const densT=lerp(AGE.dens[0],AGE.dens[1],A);
+  const gFill=Math.min(0.92,densT/7.8*0.78);
+  const segAt=tt=>{let s2=STRUCT[0];for(const x of STRUCT){if(x.t<=tt)s2=x;else break;}return s2;};
+  function carve(){
+    const cell=[]; let L=12;
+    for(let i=0;i<L;i++){
+      const leap=RNG()<0.10;
+      cell.push({on:RNG()<0.8, dur:RNG()<0.62?1:2, step:leap?(RNG()<0.5?3:-3):pick([[1,30],[-1,30],[0,25],[2,8],[-2,7]]), acc:i%3===0});
+    }
+    return cell;
+  }
+  let cell=carve(), dIdx=7, loopN=0;
+  const lean=-tatum*0.10;   // Baiãoの前傾
+  let k2=0; const nSlots=Math.floor(lenSec/tatum);
+  const gDensWin=[];        // 対話用: Gの直近密度
+  while(k2<nSlots){
+    for(let ci=0;ci<12&&k2<nSlots;ci++){
+      const c=cell[ci]; const S2=segAt(k2*tatum);
+      // 度数格子: 区間のsts×重み → midi(56-88)
+      const grid=[];
+      for(let oc=0;oc<3;oc++)for(const st5 of S2.sts)grid.push(56+oc*12+((S2.rootPc+st5)%12)-(S2.rootPc%12<8?0:12));
+      grid.sort((a,b)=>a-b);
+      dIdx=Math.max(0,Math.min(grid.length-1,dIdx+c.step));
+      if(c.on&&RNG()<gFill){
+        const m=grid[dIdx];
+        let m2=m;
+        if(RNG()<constW*0.42){                                        // 憲法スナップ(樹齢で強化): {0,5,7}へ
+          let bd=99;
+          for(let mm=m-5;mm<=m+5;mm++){const st6=(((mm%12)-S2.rootPc)%12+12)%12;
+            if((st6===0||st6===5||st6===7)&&Math.abs(mm-m)<bd){bd=Math.abs(mm-m);m2=mm;}}
+        }
+        const stRel=((m2-S2.rootPc)%12+12)%12;
+        const wgt=S2.w[stRel]||0.05;
+        if(RNG()<Math.min(1,wgt*4+0.45)){
+          const m=m2;
+          ev.push({t:Math.max(0,k2*tatum+(ci%4===2?lean:0)), m, dur:tatum*c.dur*0.9,
+                   v:(c.acc?0.62:0.4)+RNG()*0.1, voice:'G'});
+          gDensWin.push(k2*tatum);
+        }
+      }
+      k2+=c.dur;
+    }
+    loopN++;
+    if(loopN%6===0)cell=carve();
+    else if(RNG()<0.3){const i2=Math.floor(RNG()*12);cell[i2].step=Math.max(-4,Math.min(4,cell[i2].step+(RNG()<0.5?1:-1)));}
+  }
+  // ── ヘイデンの手(大地·弾かない勇気·対話律=Gの息に語る) ──
+  const gDens=tt=>gDensWin.filter(x=>x>tt-2.5&&x<tt).length;   // 直近2.5sのG音数
+  for(const S2 of STRUCT){
+    const nBars=Math.round(S2.stay/bar);
+    let hr=36+S2.rootPc; while(hr>46)hr-=12; while(hr<32)hr+=12;
+    for(let b2=0;b2<nBars;b2++){
+      const bt=S2.t+b2*bar;
+      if(RNG()<HADEN.duty*0.62){
+        // 対話律: Gが走っている(密度>6)なら根に立つだけ·Gが息をつく(<3)なら歌う
+        const busy=gDens(bt);
+        if(busy>6||RNG()<0.72){
+          ev.push({t:bt, m:hr, dur:bar*(RNG()<0.4?1.9:0.95), v:0.5+RNG()*0.08, voice:'H'});
+        } else {
+          // ヘイデンの歌: 2〜4音の低い句(順次+5度)
+          let hm=hr; let ht=bt;
+          const n2=2+Math.floor(RNG()*3);
+          for(let q=0;q<n2;q++){
+            ev.push({t:ht, m:hm, dur:beat*(RNG()<0.5?1.4:0.9), v:0.52+RNG()*0.1, voice:'H'});
+            hm+=pick([[2,3],[-2,3],[5,2],[-5,2],[7,1],[-3,2]]); hm=Math.max(30,Math.min(50,hm));
+            ht+=beat*(1+(RNG()<0.3?1:0));
+          }
+        }
+      }
+    }
+  }
+  ev.sort((a,b)=>a.t-b.t); ev.forEach((e,i)=>e.id=i+1);
+  ev.struct=STRUCT;
+  return ev;
+}
+// ═══ 描画 ═══
+function draw(){
+  const cv=g('roll'); const ctx=cv.getContext('2d');
+  cv.width=cv.clientWidth*2;
+  ctx.fillStyle='#0a0e0c'; ctx.fillRect(0,0,cv.width,cv.height);
+  if(!ST.ev.length)return;
+  const L=ST.dur||1; const W=cv.width, H=cv.height;
+  for(const S2 of (ST.ev.struct||[])){
+    ctx.fillStyle='rgba(212,180,131,0.05)';
+    if((ST.ev.struct.indexOf(S2)%2)===0)ctx.fillRect(S2.t/L*W,0,S2.stay/L*W,H);
+  }
+  for(const e of ST.ev){
+    const x=e.t/L*W, w=Math.max(2,e.dur/L*W), y=H-(e.m-28)/64*H;
+    ctx.fillStyle=e.voice==='G'?'#7fb069':'#c98a8a';
+    ctx.globalAlpha=0.5+e.v*0.5;
+    ctx.fillRect(x,y,w,4);
+  }
+  ctx.globalAlpha=1;
+  if(ST.playing){
+    const px=((performance.now()/1000-ST.t0)%L)/L*W;
+    ctx.fillStyle='#d4b483'; ctx.fillRect(px,0,2,H);
+  }
+}
+// ═══ MIDI ═══
+async function initMidi(){
+  try{
+    const a=await navigator.requestMIDIAccess();
+    const sel=g('midiSel'); sel.innerHTML='';
+    for(const o of a.outputs.values()){const el=document.createElement('option');el.value=o.name;el.textContent=o.name;sel.appendChild(el);}
+    sel.addEventListener('change',()=>{for(const o of a.outputs.values())if(o.name===sel.value)ST.midiOut=o;});
+    const first=a.outputs.values().next().value; if(first)ST.midiOut=first;
+  }catch(e){}
+}
+function sendAt(b,when){try{if(ST.midiOut)ST.midiOut.send(b,when);}catch(e){}}
+function schedule(){
+  if(!ST.ev.length)return;
+  const chG=(+g('chG').value||2)-1, chH=(+g('chH').value||1)-1;
+  const base=performance.now()+120;
+  ST.t0=(base)/1000;
+  for(const e of ST.ev){
+    const ch=e.voice==='G'?chG:chH;
+    const v=Math.max(1,Math.min(127,Math.round(e.v*127)));
+    sendAt([0x90|ch,e.m,v], base+e.t*1000);
+    sendAt([0x80|ch,e.m,0], base+(e.t+e.dur*0.96)*1000);
+  }
+  ST.playing=true;
+  const total=(ST.dur+0.5)*1000;
+  ST.timer=setTimeout(()=>{ ST.playing=false; if(g('loopOn').checked){schedule();} },total);
+  (function anim(){ if(!ST.playing)return; draw(); requestAnimationFrame(anim); })();
+}
+function panic(){
+  for(let ch=0;ch<16;ch++){sendAt([0xB0|ch,123,0],performance.now());sendAt([0xB0|ch,120,0],performance.now());}
+}
+// ═══ MIDI書出 ═══
+function vlq(n){const b=[];do{b.unshift(n&127);n>>=7;}while(n>0);for(let i=0;i<b.length-1;i++)b[i]|=128;return b;}
+function exportMidi(){
+  if(!ST.ev.length)return;
+  const tps=480/( (60/(+g('bpm').value||92))*1000 );
+  const tracks=[];
+  for(const [vc,ch] of [['H',(+g('chH').value||1)-1],['G',(+g('chG').value||2)-1]]){
+    const evs=[];
+    for(const e of ST.ev.filter(x=>x.voice===vc)){
+      evs.push([Math.round(e.t*1000*tps),0x90|ch,e.m,Math.max(1,Math.round(e.v*127))]);
+      evs.push([Math.round((e.t+e.dur*0.96)*1000*tps),0x80|ch,e.m,0]);
+    }
+    evs.sort((a,b)=>a[0]-b[0]);
+    const tr=[]; let last=0;
+    for(const [tk,s2,m2,v2] of evs){tr.push(...vlq(tk-last),s2,m2,v2);last=tk;}
+    tr.push(...vlq(0),0xFF,0x2F,0);
+    tracks.push(tr);
+  }
+  const head=[0x4D,0x54,0x68,0x64,0,0,0,6,0,1,0,tracks.length,0x01,0xE0];
+  const parts=[new Uint8Array(head)];
+  for(const tr of tracks){
+    const h2=[0x4D,0x54,0x72,0x6B,(tr.length>>24)&255,(tr.length>>16)&255,(tr.length>>8)&255,tr.length&255];
+    parts.push(new Uint8Array(h2),new Uint8Array(tr));
+  }
+  let tot=0; for(const p of parts)tot+=p.length;
+  const out=new Uint8Array(tot); let p2=0;
+  for(const x of parts){out.set(x,p2);p2+=x.length;}
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([out],{type:'audio/midi'}));
+  a.download='montreal_age'+(g('age').value)+'_seed'+(g('seed').value)+'.mid'; a.click();
+  g('stat').textContent='MIDI書出: H+G 2トラック';
+}
+// ═══ UI ═══
+g('age').addEventListener('input',()=>{g('ageLbl').textContent=(+g('age').value<50?'197x':'198x')+' ('+g('age').value+'%)';});
+g('btnGen').addEventListener('click',()=>{
+  ST.ev=generate(); ST.dur=+g('genLen').value||240;
+  g('stat').textContent='生成: '+ST.ev.length+'音 / 区間'+ST.ev.struct.length+' / 樹齢'+g('age').value+'%';
+  draw();
+});
+g('btnPlay').addEventListener('click',()=>{if(!ST.ev.length)return;schedule();g('stat').textContent='再生中';});
+g('btnStop').addEventListener('click',()=>{ST.playing=false;clearTimeout(ST.timer);panic();g('stat').textContent='停止';});
+g('btnPanic').addEventListener('click',panic);
+g('btnMidi').addEventListener('click',exportMidi);
+initMidi();
+</script></body></html>
